@@ -165,6 +165,7 @@ void Store::appendModule(Module* module)
 
 void Store::appendInstance(Instance* instance)
 {
+    std::lock_guard<std::mutex> guard(m_objectListLock);
     instance->setOwnerStore(this);
     instance->m_storeIndex = m_instances.size();
     m_instances.push_back(instance);
@@ -173,6 +174,7 @@ void Store::appendInstance(Instance* instance)
 
 void Store::appendExtern(Extern* ext)
 {
+    std::lock_guard<std::mutex> guard(m_objectListLock);
     ext->setOwnerStore(this);
     ext->m_storeIndex = m_externs.size();
     m_externs.push_back(ext);
@@ -742,6 +744,26 @@ static void removeStoreObject(Vector<T*>& objects, T* object)
     objects.resizeWithUninitializedValues(objects.size() - 1);
 }
 
+void Store::removeInstance(Instance* instance, const std::vector<Extern*>& ownedExterns)
+{
+    std::lock_guard<std::mutex> guard(m_objectListLock);
+
+    // Shift instead of swapping with the last one, since getLastInstance() relies on the order.
+    for (size_t i = instance->m_storeIndex + 1; i < m_instances.size(); i++) {
+        m_instances[i - 1] = m_instances[i];
+        m_instances[i - 1]->m_storeIndex = i - 1;
+    }
+    m_instances.resizeWithUninitializedValues(m_instances.size() - 1);
+
+    // The instance reads its memories while being freed, so free it before the externs.
+    Instance::freeInstance(instance);
+
+    for (Extern* ext : ownedExterns) {
+        removeStoreObject(m_externs, ext);
+        delete ext;
+    }
+}
+
 void Store::freeObjects(std::vector<StoreObject*>& dead)
 {
     // Instances unlink memory buffers and read module metadata while dying.
@@ -832,18 +854,45 @@ FunctionType* Store::getDefaultFunctionType(Value::Type type)
     return const_cast<FunctionType*>(g_defaultFunctionTypes + static_cast<size_t>(type));
 }
 
-Waiter* Store::getWaiter(void* address)
+Waiter* Store::getWaiter(void* address, bool createWaiter)
 {
     std::lock_guard<std::mutex> guard(m_waiterListLock);
     for (size_t i = 0; i < m_waiterList.size(); i++) {
         if (m_waiterList[i]->m_address == address) {
+            m_waiterList[i]->m_userCount++;
             return m_waiterList[i];
         }
     }
 
+    if (!createWaiter) {
+        return nullptr;
+    }
+
     Waiter* waiter = new Waiter(address);
+    waiter->m_userCount = 1;
     m_waiterList.push_back(waiter);
     return waiter;
+}
+
+void Store::releaseWaiter(Waiter* waiter)
+{
+    std::lock_guard<std::mutex> guard(m_waiterListLock);
+    ASSERT(waiter->m_userCount > 0);
+
+    waiter->m_userCount--;
+    if (waiter->m_userCount > 0) {
+        return;
+    }
+
+    ASSERT(waiter->m_waiterItemList.empty());
+
+    auto it = std::find(m_waiterList.begin(), m_waiterList.end(), waiter);
+    ASSERT(it != m_waiterList.end());
+
+    *it = m_waiterList.back();
+    m_waiterList.pop_back();
+
+    delete waiter;
 }
 
 FunctionType* Store::createDefinedFunctionType(DefinedFunctionType type)

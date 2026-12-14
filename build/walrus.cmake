@@ -63,14 +63,45 @@ SET (WALRUS_SRC_LIST
 # Dependencies must be linkable into shared Walrus libraries too.
 SET (WALRUS_THIRDPARTY_CFLAGS ${WALRUS_THIRDPARTY_CFLAGS} ${WALRUS_CXXFLAGS_SHAREDLIB})
 
+# wasi-threads runs Wasm on several threads that share one GC heap.
+IF (WALRUS_GC AND WALRUS_WASI)
+    SET (WALRUS_GC_THREADS ON)
+ENDIF()
+
 FUNCTION (WALRUS_ADD_GCUTIL)
     SET (GCUTIL_CFLAGS ${WALRUS_THIRDPARTY_CFLAGS})
     IF (WALRUS_SMALL_CONFIG)
         SET (GCUTIL_CFLAGS ${GCUTIL_CFLAGS} -DSMALL_CONFIG -DMAX_HEAP_SECTS=512)
     ENDIF()
+
+    # MSVC has no __atomic builtins, so the GC takes its atomic operations from libatomic_ops instead.
+    SET (GCUTIL_USE_LIBATOMIC_OPS OFF)
+    IF (WALRUS_GC_THREADS)
+        SET (GCUTIL_CFLAGS ${GCUTIL_CFLAGS} -DGC_THREADS=1)
+        IF (CMAKE_C_COMPILER_ID STREQUAL "MSVC")
+            SET (GCUTIL_USE_LIBATOMIC_OPS ON)
+        ELSE()
+            SET (GCUTIL_CFLAGS ${GCUTIL_CFLAGS} -DGC_BUILTIN_ATOMIC=1)
+        ENDIF()
+    ENDIF()
+
     SET (GCUTIL_BUILD_SHARED_LIBS ${WALRUS_BUILD_GC_SHARED_LIBS})
     SET (COMPILER_CLANG_CL ${WALRUS_COMPILER_CLANG_CL})
     ADD_SUBDIRECTORY (${WALRUS_ROOT}/third_party/GCutil ${CMAKE_CURRENT_BINARY_DIR}/third_party/GCutil)
+
+    IF (GCUTIL_USE_LIBATOMIC_OPS)
+        # Only the headers are needed on MSVC.
+        INCLUDE (FetchContent)
+        FETCHCONTENT_POPULATE (libatomic_ops
+            QUIET
+            GIT_REPOSITORY https://github.com/ivmai/libatomic_ops.git
+            GIT_TAG v7.10.0
+            SOURCE_DIR ${CMAKE_CURRENT_BINARY_DIR}/_deps/libatomic_ops-src
+            BINARY_DIR ${CMAKE_CURRENT_BINARY_DIR}/_deps/libatomic_ops-build
+            SUBBUILD_DIR ${CMAKE_CURRENT_BINARY_DIR}/_deps/libatomic_ops-subbuild
+        )
+        TARGET_INCLUDE_DIRECTORIES (gc-lib PRIVATE ${libatomic_ops_SOURCE_DIR}/src)
+    ENDIF()
 ENDFUNCTION()
 IF (WALRUS_GC)
     # avoid adding it twice when escargot already provides it
@@ -79,6 +110,10 @@ IF (WALRUS_GC)
     ENDIF()
     LIST (APPEND WALRUS_LIBRARIES gc-lib)
     LIST (APPEND WALRUS_DEFINITIONS -DENABLE_GC)
+    IF (WALRUS_GC_THREADS)
+        # GC_NO_THREAD_DECLS keeps gc.h from including the whole windows.h into every file on Windows.
+        LIST (APPEND WALRUS_DEFINITIONS -DGC_THREADS=1 -DGC_NO_THREAD_REDIRECTS=1 -DGC_NO_THREAD_DECLS=1)
+    ENDIF()
 ENDIF()
 
 # wabt
@@ -179,6 +214,12 @@ IF (WALRUS_BUILD_API_TESTS)
         ADD_EXECUTABLE (wasm-c-api-gc-references ${WALRUS_ROOT}/test/api/gc_references.c)
         TARGET_LINK_LIBRARIES (wasm-c-api-gc-references walrus-api-test-wat ${WALRUS_TARGET})
         ADD_TEST (NAME wasm-c-api-gc-references COMMAND wasm-c-api-gc-references)
+        ADD_EXECUTABLE (wasm-c-api-ref-type-regressions ${WALRUS_ROOT}/test/api/ref_type_regressions.c)
+        TARGET_LINK_LIBRARIES (wasm-c-api-ref-type-regressions walrus-api-test-wat ${WALRUS_TARGET})
+        ADD_TEST (NAME wasm-c-api-globaltype-simplification COMMAND wasm-c-api-ref-type-regressions globaltype-simplification)
+        ADD_TEST (NAME wasm-c-api-defined-funcref-roundtrip COMMAND wasm-c-api-ref-type-regressions defined-funcref-roundtrip)
+        ADD_TEST (NAME wasm-c-api-reflected-host-signature COMMAND wasm-c-api-ref-type-regressions reflected-host-signature)
+        ADD_TEST (NAME wasm-c-api-missing-type-info COMMAND wasm-c-api-ref-type-regressions missing-type-info)
     ENDIF()
     ADD_TEST (NAME wasm-c-api-store-collection COMMAND wasm-c-api-store-collection)
     ADD_EXECUTABLE (wasm-c-api-store-lifetime ${WALRUS_ROOT}/test/api/store_lifetime.c)

@@ -207,12 +207,7 @@ struct wasm_globaltype_t : wasm_externtype_t {
     {
     }
 
-    wasm_globaltype_t(const GlobalType* type)
-        : wasm_externtype_t(WASM_EXTERN_GLOBAL)
-        , valtype(type->type())
-        , mut(type->isMutable() ? WASM_VAR : WASM_CONST)
-    {
-    }
+    wasm_globaltype_t(const GlobalType* type);
 
     own wasm_globaltype_t* clone() const
     {
@@ -590,7 +585,11 @@ static bool CheckWalrusRefType(const Type& type, const wasm_ref_t* ref)
         const Object* obj = ref->obj;
 
         if (type == Value::DefinedRef || type == Value::NullDefinedRef) {
-            return type.ref()->isSubTypeOf(obj->objectTypeInfo());
+            const CompositeType* expected = type.ref();
+            const CompositeType* actual = obj->objectTypeInfo();
+            ASSERT(expected != nullptr);
+            // Host functions created through wasm_func_new have no canonical type.
+            return actual != nullptr && expected->isSubTypeOf(actual);
         }
 
         Object::Kind kind = obj->kind();
@@ -638,17 +637,18 @@ static bool CheckWalrusType(const Type& type, const wasm_val_t* val)
     case WASM_V128:
         return type == Value::V128;
     case WASM_FUNCREF:
-        if (val->of.ref != nullptr && val->of.ref->obj->kind() != Object::FunctionKind) {
+        if (val->of.ref != nullptr && (val->of.ref->isI31() || val->of.ref->obj->kind() != Object::FunctionKind)) {
             return false;
         }
         return CheckWalrusRefType(type, val->of.ref);
     case WASM_ANYREF:
-        if (val->of.ref != nullptr && (val->of.ref->obj->kind() == Object::FunctionKind || val->of.ref->obj->kind() == Object::ExceptionKind)) {
+        if (val->of.ref != nullptr && !val->of.ref->isI31()
+            && (val->of.ref->obj->kind() == Object::FunctionKind || val->of.ref->obj->kind() == Object::ExceptionKind)) {
             return false;
         }
         return CheckWalrusRefType(type, val->of.ref);
     case WASM_EXNREF:
-        if (val->of.ref != nullptr && val->of.ref->obj->kind() != Object::ExceptionKind) {
+        if (val->of.ref != nullptr && (val->of.ref->isI31() || val->of.ref->obj->kind() != Object::ExceptionKind)) {
             return false;
         }
         return CheckWalrusRefType(type, val->of.ref);
@@ -656,6 +656,16 @@ static bool CheckWalrusType(const Type& type, const wasm_val_t* val)
         RELEASE_ASSERT_NOT_REACHED();
         return false;
     }
+}
+
+static Type GetNextWalrusType(const TypeVector& types, Value::Type type, size_t& refIndex)
+{
+    if (type != Value::DefinedRef && type != Value::NullDefinedRef) {
+        return Type(type);
+    }
+
+    ASSERT(refIndex < types.refs().size());
+    return Type(type, types.refs()[refIndex++]);
 }
 
 // Common Internal Methods
@@ -715,11 +725,39 @@ static Value::Type ToWalrusValueType(const wasm_valkind_t& kind)
     }
 }
 
+static Value::Type ToSimpleCAPIValueType(const Type& type)
+{
+    if (!type.isConcreteType()) {
+        return type.type();
+    }
+
+    ASSERT(type.ref());
+    bool nullable = type.isNullableRef();
+    switch (type.ref()->kind()) {
+    case ObjectType::FunctionKind:
+        return nullable ? Value::NullFuncRef : Value::FuncRef;
+    case ObjectType::StructKind:
+        return nullable ? Value::NullStructRef : Value::StructRef;
+    case ObjectType::ArrayKind:
+        return nullable ? Value::NullArrayRef : Value::ArrayRef;
+    default:
+        RELEASE_ASSERT_NOT_REACHED();
+        return Value::Void;
+    }
+}
+
 static void FromWalrusValueTypes(const TypeVector& types, wasm_valtype_vec_t* out)
 {
     wasm_valtype_vec_new_uninitialized(out, types.size());
+    size_t refIndex = 0;
     for (size_t i = 0; i < types.size(); i++) {
-        out->data[i] = new wasm_valtype_t(types.types()[i]);
+        Value::Type type = types.types()[i];
+        const CompositeType* ref = nullptr;
+        if (type == Value::DefinedRef || type == Value::NullDefinedRef) {
+            ASSERT(refIndex < types.refs().size());
+            ref = types.refs()[refIndex++];
+        }
+        out->data[i] = new wasm_valtype_t(ToSimpleCAPIValueType(Type(type, ref)));
     }
 }
 
@@ -744,7 +782,7 @@ static own wasm_ref_t* NewWasmRef(const Object* obj)
     return new wasm_ref_t(obj);
 }
 
-static wasm_val_t FromWalrusValue(const Value& val)
+static wasm_val_t FromWalrusValue(const Value& val, const Type* declaredType = nullptr)
 {
     wasm_val_t result;
     switch (val.type()) {
@@ -774,6 +812,8 @@ static wasm_val_t FromWalrusValue(const Value& val)
         result.of.ref = val.asFunction() ? NewWasmRef(val.asFunction()) : nullptr;
         break;
     case Value::Type::NoFuncRef:
+        RELEASE_ASSERT_NOT_REACHED();
+        break;
     case Value::Type::NullNoFuncRef:
         result.kind = WASM_FUNCREF;
         result.of.ref = nullptr;
@@ -788,6 +828,14 @@ static wasm_val_t FromWalrusValue(const Value& val)
     default:
         ASSERT(Value::isRefType(val.type()));
         result.kind = WASM_ANYREF;
+        if (val.type() == Value::DefinedRef || val.type() == Value::NullDefinedRef) {
+            const Object* obj = reinterpret_cast<Object*>(val.asReference());
+            const CompositeType* concrete = declaredType ? declaredType->ref() : nullptr;
+            if ((obj && obj->kind() == Object::FunctionKind)
+                || (!obj && concrete && concrete->kind() == ObjectType::FunctionKind)) {
+                result.kind = WASM_FUNCREF;
+            }
+        }
         result.of.ref = val.asReference() != nullptr ? NewWasmRef(reinterpret_cast<Object*>(val.asReference())) : nullptr;
         break;
     }
@@ -819,10 +867,13 @@ static Value ToWalrusValue(const wasm_val_t& val)
     }
 }
 
-static void FromWalrusValues(wasm_val_t* results, const Value* values, const uint32_t num)
+static void FromWalrusValues(wasm_val_t* results, const Value* values, const uint32_t num,
+                             const TypeVector* types = nullptr)
 {
+    size_t refIndex = 0;
     for (uint32_t i = 0; i < num; i++) {
-        results[i] = FromWalrusValue(values[i]);
+        Type declared = types ? GetNextWalrusType(*types, types->types()[i], refIndex) : Type(Value::Void);
+        results[i] = FromWalrusValue(values[i], types ? &declared : nullptr);
     }
 }
 
@@ -839,6 +890,13 @@ wasm_functype_t::wasm_functype_t(const FunctionType* type)
 {
     FromWalrusValueTypes(type->param(), &params);
     FromWalrusValueTypes(type->result(), &results);
+}
+
+wasm_globaltype_t::wasm_globaltype_t(const GlobalType* type)
+    : wasm_externtype_t(WASM_EXTERN_GLOBAL)
+    , valtype(ToSimpleCAPIValueType(type->type()))
+    , mut(type->isMutable() ? WASM_VAR : WASM_CONST)
+{
 }
 
 extern "C" {
@@ -1060,13 +1118,13 @@ void wasm_val_delete(own wasm_val_t* val)
 
 void wasm_val_copy(own wasm_val_t* out, const wasm_val_t* src)
 {
-    if (wasm_valkind_is_ref(src->kind)) {
-        out->kind = src->kind;
-        // FIXME
-        out->of.ref = src->of.ref ? NewWasmRef(src->of.ref->get()) : nullptr;
-    } else {
+    if (!wasm_valkind_is_ref(src->kind)) {
         *out = *src;
+        return;
     }
+
+    out->kind = src->kind;
+    out->of.ref = src->of.ref != nullptr ? NewWasmRef(src->of.ref->get()) : nullptr;
 }
 
 // References
@@ -1220,10 +1278,12 @@ static FunctionType* ToWalrusFunctionType(const wasm_functype_t* ft, bool canoni
     TypeVector* results = functionType->initResult();
 
     for (uint32_t i = 0; i < ft->params.size; i++) {
-        params->setType(i, ft->params.data[i]->type);
+        const wasm_valtype_t* valtype = ft->params.data[i];
+        params->setType(i, valtype->type);
     }
     for (uint32_t i = 0; i < ft->results.size; i++) {
-        results->setType(i, ft->results.data[i]->type);
+        const wasm_valtype_t* valtype = ft->results.data[i];
+        results->setType(i, valtype->type);
     }
 
     functionType->initDone();
@@ -1246,14 +1306,29 @@ own wasm_func_t* wasm_func_new(
             auto resultCount = functionType->result().size();
             wasm_val_vec_t results = { resultCount, new wasm_val_t[resultCount]() };
             std::unique_ptr<wasm_val_vec_t, decltype(&wasm_val_vec_delete)> resultsOwner(&results, wasm_val_vec_delete);
-            FromWalrusValues(params.data, argv, argc);
+            FromWalrusValues(params.data, argv, argc, &functionType->param());
 
             auto trap = callback(&params, &results);
 
             if (trap) {
-                // TODO
+                size_t messageSize = trap->message.size;
+                if (messageSize && trap->message.data[messageSize - 1] == '\0') {
+                    --messageSize;
+                }
+                std::string msg;
+                if (messageSize) {
+                    msg.assign(trap->message.data, messageSize);
+                }
                 wasm_trap_delete(trap);
-                RELEASE_ASSERT_NOT_REACHED();
+                Trap::throwException(msg);
+            }
+
+            size_t refIndex = 0;
+            for (size_t i = 0; i < resultCount; ++i) {
+                Value::Type type = functionType->result().types()[i];
+                if (!CheckWalrusType(GetNextWalrusType(functionType->result(), type, refIndex), &results.data[i])) {
+                    Trap::throwException("incompatible callback result");
+                }
             }
 
             ToWalrusValues(result, results.data, results.size);
@@ -1281,14 +1356,29 @@ own wasm_func_t* wasm_func_new_with_env(
             auto resultCount = functionType->result().size();
             wasm_val_vec_t results = { resultCount, new wasm_val_t[resultCount]() };
             std::unique_ptr<wasm_val_vec_t, decltype(&wasm_val_vec_delete)> resultsOwner(&results, wasm_val_vec_delete);
-            FromWalrusValues(params.data, argv, argc);
+            FromWalrusValues(params.data, argv, argc, &functionType->param());
 
             auto trap = callback(env, &params, &results);
 
             if (trap) {
-                // TODO
+                size_t messageSize = trap->message.size;
+                if (messageSize && trap->message.data[messageSize - 1] == '\0') {
+                    --messageSize;
+                }
+                std::string msg;
+                if (messageSize) {
+                    msg.assign(trap->message.data, messageSize);
+                }
                 wasm_trap_delete(trap);
-                RELEASE_ASSERT_NOT_REACHED();
+                Trap::throwException(msg);
+            }
+
+            size_t refIndex = 0;
+            for (size_t i = 0; i < resultCount; ++i) {
+                Value::Type type = functionType->result().types()[i];
+                if (!CheckWalrusType(GetNextWalrusType(functionType->result(), type, refIndex), &results.data[i])) {
+                    Trap::throwException("incompatible callback result");
+                }
             }
 
             ToWalrusValues(result, results.data, results.size);
@@ -1320,6 +1410,17 @@ own wasm_trap_t* wasm_func_call(
     size_t paramNum = wasm_func_param_arity(func);
     size_t resultNum = wasm_func_result_arity(func);
 
+    const FunctionType* functionType = func->get()->functionType();
+    const auto& params = functionType->param();
+    const auto& resultTypes = functionType->result();
+    size_t refIndex = 0;
+    for (size_t i = 0; i < paramNum; ++i) {
+        Value::Type type = params.types()[i];
+        if (!CheckWalrusType(GetNextWalrusType(params, type, refIndex), &args->data[i])) {
+            return new wasm_trap_t(new Trap(), "incompatible function argument");
+        }
+    }
+
     ValueVector walrusArgs, walrusResults;
     walrusArgs.resize(paramNum);
     walrusResults.resize(resultNum);
@@ -1345,7 +1446,7 @@ own wasm_trap_t* wasm_func_call(
         return new wasm_trap_t(new Trap(), trapResult.exception->message());
     }
 
-    FromWalrusValues(results->data, walrusResults.data(), resultNum);
+    FromWalrusValues(results->data, walrusResults.data(), resultNum, &resultTypes);
     return nullptr;
 }
 
@@ -1353,8 +1454,13 @@ own wasm_trap_t* wasm_func_call(
 own wasm_global_t* wasm_global_new(
     wasm_store_t* store, const wasm_globaltype_t* gt, const wasm_val_t* val)
 {
+    Type declaredType(gt->valtype.type);
+    if (!CheckWalrusType(declaredType, val)) {
+        return nullptr;
+    }
     Value value = ToWalrusValue(*val);
-    Global* glob = Global::createGlobal(store->get(), value, MutableType(value.type(), gt->mut));
+    Global* glob = Global::createGlobal(store->get(), value,
+                                        MutableType(declaredType.type(), gt->mut));
     return new wasm_global_t(glob, gt->clone());
 }
 
@@ -1365,7 +1471,8 @@ own wasm_globaltype_t* wasm_global_type(const wasm_global_t* glob)
 
 void wasm_global_get(const wasm_global_t* glob, own wasm_val_t* out)
 {
-    *out = FromWalrusValue(glob->get()->value());
+    Type declared = glob->get()->type();
+    *out = FromWalrusValue(glob->get()->value(), &declared);
 }
 
 void wasm_global_set(wasm_global_t* glob, const wasm_val_t* val)
@@ -1532,7 +1639,11 @@ own wasm_tag_t* wasm_tag_new(wasm_store_t* store, const wasm_tagtype_t* tt)
     store->get()->requestCollection();
 
     Vector<CompositeType*> types;
-    types.push_back(ToWalrusFunctionType(tt->functype, true));
+    FunctionType* functionType = ToWalrusFunctionType(tt->functype, true);
+    if (!functionType) {
+        return nullptr;
+    }
+    types.push_back(functionType);
     store->get()->getTypeStore().updateTypes(types);
     Tag* tag = Tag::createTag(store->get(), types[0]->asFunction());
     store->get()->getTypeStore().releaseTypes(types);
@@ -1981,7 +2092,7 @@ const wasm_ref_t* wasm_foreign_as_ref_const(const wasm_foreign_t* foreign)
 
 wasm_foreign_t* wasm_ref_as_foreign(wasm_ref_t* ref)
 {
-    return ref && !(reinterpret_cast<uintptr_t>(ref->get()) & 1)
+    return ref && !ref->isI31()
             && ref->get()->kind() == Object::ForeignKind
         ? static_cast<wasm_foreign_t*>(ref)
         : nullptr;
@@ -1997,7 +2108,30 @@ own wasm_foreign_t* wasm_foreign_new(wasm_store_t* store)
     return new wasm_foreign_t(new Foreign(store->get()));
 }
 
-WASM_IMPL_REF(func);
+WASM_IMPL_REF_BASE(func);
+
+wasm_ref_t* wasm_func_as_ref(wasm_func_t* subclass)
+{
+    return subclass;
+}
+
+const wasm_ref_t* wasm_func_as_ref_const(const wasm_func_t* subclass)
+{
+    return subclass;
+}
+
+wasm_func_t* wasm_ref_as_func(wasm_ref_t* ref)
+{
+    return ref && !ref->isI31()
+            && ref->get()->isFunction()
+        ? static_cast<wasm_func_t*>(ref)
+        : nullptr;
+}
+
+const wasm_func_t* wasm_ref_as_func_const(const wasm_ref_t* ref)
+{
+    return wasm_ref_as_func(const_cast<wasm_ref_t*>(ref));
+}
 WASM_IMPL_REF(global);
 WASM_IMPL_REF(instance);
 WASM_IMPL_REF(memory);
